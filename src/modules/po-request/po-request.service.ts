@@ -19,6 +19,8 @@ const ATTACHMENT_DIR = 'po_pr_attach';
 /** Folder penanda email approval: storage/app/mail_cache/send_porequest/{Ymd}/. */
 const APPROVAL_CACHE_DIR = 'send_porequest';
 const LABEL = 'Purchase Requisition';
+/** Sapaan "Dear ..." pada salinan feedback ke mgr.pl_project.email_purchasing. */
+const PURCHASING_GREETING = 'Team Purchasing';
 const AUDIT_CHANNEL = 'approval';
 
 /** Nilai default bila body dari SP tidak membawa module/type approval. */
@@ -55,7 +57,7 @@ interface ApprovalToken {
  *     -> EXEC SP (update status, buka level berikutnya, SP memanggil /api/maildata lagi)
  *   selesai (final approve / revise / reject)
  *     -> SP x_send_mail_feedback_po_request --POST /api/maildata (PoRequestFeedback)--> sendFeedback()
- *     -> email ke pembuat PR
+ *     -> email ke pembuat PR, dan salinan ke mgr.pl_project.email_purchasing ("Dear Team Purchasing")
  */
 @Injectable()
 export class PoRequestService {
@@ -193,12 +195,14 @@ export class PoRequestService {
       subject: `(${option.done}) ${LABEL} No. ${docNo}`,
     };
 
+    const cacheKeyParts = [body.entity_cd, docNo, status, body.level_no, body.feedback_key].map(safeKey);
+    let makerMessage: string;
     try {
       const result = await this.approvalMail.sendGuarded({
         emailAddr: body.email_addr,
         cacheDir: 'feedback_porequest',
         cachePrefix: 'email_feedback_sent_',
-        cacheKeyParts: [body.entity_cd, docNo, status, body.level_no, body.feedback_key].map(safeKey),
+        cacheKeyParts,
         view: 'email.porequest.feedback',
         subject: dataArray.subject,
         data: { dataArray },
@@ -209,11 +213,80 @@ export class PoRequestService {
         trxAction: 'EMAIL_FEEDBACK',
         logContext: { status, level_no: trxContext.level_no },
       });
-
-      return result.message;
+      makerMessage = result.message;
     } catch (err: any) {
       this.logger.channel('sendmail').error(`Gagal mengirim feedback: ${err?.message ?? err}`);
       this.logger.transaction('EMAIL_FEEDBACK', 'GAGAL', `${LABEL} No. ${docNo}: ${err?.message ?? err}`, trxContext);
+      makerMessage = `Gagal mengirim email: ${err?.message ?? err}`;
+    }
+
+    // Salinan ke team purchasing proyek. Pesan maker tetap di depan karena SP membaca awalannya.
+    const purchasing = await this.sendPurchasingFeedback(body, dataArray, cacheKeyParts, trxContext);
+    return purchasing ? `${makerMessage} | Purchasing: ${purchasing}` : makerMessage;
+  }
+
+  /**
+   * Feedback yang sama ke mgr.pl_project.email_purchasing (per entity_cd + project_no), dengan sapaan
+   * "Team Purchasing". Dilewati bila kolom kosong / tidak berisi alamat email yang valid.
+   * Mengembalikan null bila tidak ada yang dikirim.
+   */
+  private async sendPurchasingFeedback(
+    body: Record<string, any>,
+    dataArray: Record<string, any>,
+    cacheKeyParts: string[],
+    trxContext: Record<string, unknown>,
+  ): Promise<string | null> {
+    const entityCd = text(body.entity_cd);
+    const projectNo = text(body.project_no);
+    const docNo = text(body.doc_no);
+    const context = { ...trxContext, project_no: projectNo, penerima: 'purchasing' };
+
+    let raw: string | null;
+    try {
+      raw = await this.db.value<string>(
+        `SELECT TOP 1 email_purchasing FROM mgr.pl_project WITH (NOLOCK) WHERE entity_cd = ? AND project_no = ?`,
+        [entityCd, projectNo],
+      );
+    } catch (err: any) {
+      this.logger.transaction(
+        'EMAIL_FEEDBACK',
+        'GAGAL',
+        `${LABEL} No. ${docNo}: email_purchasing tidak dapat dibaca: ${err?.message ?? err}`,
+        context,
+      );
+      return null;
+    }
+
+    const addresses = splitValidEmails(raw);
+    if (addresses.length === 0) {
+      this.logger.transaction(
+        'EMAIL_FEEDBACK',
+        'LEWAT',
+        `${LABEL} No. ${docNo}: email_purchasing proyek ${projectNo} kosong / bukan email`,
+        context,
+      );
+      return null;
+    }
+
+    try {
+      const result = await this.approvalMail.sendGuarded({
+        emailAddr: addresses.join(';'),
+        cacheDir: 'feedback_porequest',
+        cachePrefix: 'email_feedback_purchasing_sent_',
+        cacheKeyParts,
+        view: 'email.porequest.feedback',
+        subject: dataArray.subject,
+        data: { dataArray: { ...dataArray, user_name: PURCHASING_GREETING } },
+        entityCd,
+        entityName: dataArray.entity_name,
+        logLabel: `Email Feedback Purchasing ${LABEL}`,
+        docNo,
+        trxAction: 'EMAIL_FEEDBACK',
+        logContext: { status: trxContext.status, level_no: trxContext.level_no, penerima: 'purchasing' },
+      });
+      return result.message;
+    } catch (err: any) {
+      this.logger.transaction('EMAIL_FEEDBACK', 'GAGAL', `${LABEL} No. ${docNo} (purchasing): ${err?.message ?? err}`, context);
       return `Gagal mengirim email: ${err?.message ?? err}`;
     }
   }
@@ -470,6 +543,14 @@ function tokenHint(value: any): string {
   if (raw === '') return '"" (kosong)';
   const shown = raw.length > 40 ? `${raw.slice(0, 20)}...${raw.slice(-8)}` : raw;
   return `"${shown}" (${raw.length} karakter)`;
+}
+
+/** Pecah daftar email (dipisah ; atau ,) dan buang yang bukan alamat email. */
+function splitValidEmails(value: any): string[] {
+  return String(value ?? '')
+    .split(/[;,]/)
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item));
 }
 
 function text(value: any): string {
