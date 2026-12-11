@@ -4,6 +4,7 @@ import { AttachmentService } from '../../common/attachment/attachment.service';
 import { MailCacheService } from '../../common/cache/mail-cache.service';
 import { TokenService } from '../../common/crypto/token.service';
 import { DatabaseService, ProcedureResult } from '../../common/database/database.service';
+import { APPROVAL_STATUS, normalizeStatus, safeKey, text, tokenHint } from '../../common/helpers/approval.helper';
 import { FormatHelper } from '../../common/helpers/format.helper';
 import { maskEmail, redactPayload } from '../../common/helpers/redact.helper';
 import { AppLoggerService } from '../../common/logger/app-logger.service';
@@ -27,12 +28,7 @@ const AUDIT_CHANNEL = 'approval';
 const DEFAULT_APPR_MODULE = 'PR';
 const DEFAULT_APPR_TYPE = 'C';
 
-/** Status yang dikirim ke SP: A = Approve, M = Revise (modify), C = Reject. */
-const STATUS: Record<string, { name: string; color: string; button: string; done: string; image: string }> = {
-  A: { name: 'Approval', color: '#1ee0ac', button: 'Approve', done: 'Approved', image: 'approved.png' },
-  M: { name: 'Revision', color: '#f4bd0e', button: 'Revise', done: 'Revised', image: 'revise.png' },
-  C: { name: 'Rejection', color: '#e85347', button: 'Reject', done: 'Rejected', image: 'reject.png' },
-};
+const STATUS = APPROVAL_STATUS;
 
 /** Isi token pada link Approve/Revise/Reject. */
 interface ApprovalToken {
@@ -524,42 +520,12 @@ export class PoRequestService {
   }
 }
 
-/**
- * Kode status dalam huruf besar. `R` adalah kode Reject lama: link di email yang sudah
- * terkirim sebelum perubahan ke `C` tetap berlaku.
- */
-function normalizeStatus(value: any): string {
-  const status = text(value).toUpperCase();
-  return status === 'R' ? 'C' : status;
-}
-
-/**
- * Token dari URL untuk log saat gagal dibaca: id pendek ditulis utuh (bisa dicari di
- * mgr.approval_url_token), token inline panjang dipotong. Selalu disertai panjangnya
- * supaya token yang terpotong / bertambah karakter terlihat.
- */
-function tokenHint(value: any): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  if (raw === '') return '"" (kosong)';
-  const shown = raw.length > 40 ? `${raw.slice(0, 20)}...${raw.slice(-8)}` : raw;
-  return `"${shown}" (${raw.length} karakter)`;
-}
-
 /** Pecah daftar email (dipisah ; atau ,) dan buang yang bukan alamat email. */
 function splitValidEmails(value: any): string[] {
   return String(value ?? '')
     .split(/[;,]/)
     .map((item) => item.trim().toLowerCase())
     .filter((item) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item));
-}
-
-function text(value: any): string {
-  return value === null || value === undefined ? '' : String(value).trim();
-}
-
-/** Bagian nama file penanda anti double-send: hanya karakter aman untuk nama file. */
-function safeKey(value: any): string {
-  return text(value).replace(/[^A-Za-z0-9_-]+/g, '');
 }
 
 function auditContext(data: ApprovalToken, status: string): Record<string, any> {

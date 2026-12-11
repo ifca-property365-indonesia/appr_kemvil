@@ -1,19 +1,24 @@
 import { Body, Controller, Get, Header, Param, Post } from '@nestjs/common';
 import { ApiBody, ApiConsumes, ApiOperation, ApiParam, ApiProduces, ApiTags } from '@nestjs/swagger';
+import { PoOrderService } from '../po-order/po-order.service';
 import { PoRequestService } from './po-request.service';
 
 @ApiTags('Purchase Requisition')
 @Controller('api')
 export class PoRequestController {
-  constructor(private readonly service: PoRequestService) {}
+  constructor(
+    private readonly service: PoRequestService,
+    private readonly poOrder: PoOrderService,
+  ) {}
 
-  /** POST /api/maildata - dipanggil SP x_send_mail_approval_po_request. */
+  /** POST /api/maildata - dipanggil SP approval PR (x_send_mail_approval_po_request) dan PO (x_send_mail_approval_po_order). */
   @Post('maildata')
   @Header('Content-Type', 'text/plain; charset=utf-8')
   @ApiOperation({
     summary: 'Kirim email approval / feedback (dipanggil SP)',
     description:
-      'module = PoRequest -> email ke approver; module = PoRequestFeedback -> email feedback ke pembuat PR. ' +
+      'module = PoRequest -> email ke approver PR; module = PoRequestFeedback -> email feedback ke pembuat PR. ' +
+      'module = PoOrder -> email ke approver PO; module = PoOrderFeedback -> email feedback ke pembuat PO. ' +
       'Balasan teks "Email berhasil dikirim ke: ..." dibaca SP sebagai sukses.',
   })
   @ApiProduces('text/plain')
@@ -44,6 +49,9 @@ export class PoRequestController {
     },
   })
   send(@Body() body: Record<string, any>) {
+    if (body?.module === 'PoOrder' || body?.module === 'PoOrderFeedback') {
+      return this.poOrder.send(body);
+    }
     return this.service.send(body);
   }
 
