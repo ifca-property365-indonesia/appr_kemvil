@@ -8,7 +8,7 @@
  * POST JSON ke {api_mail}/api/qrcode (appr_module PO -> aplikasi membaca mgr.po_approver).
  * Gagal tidak membatalkan approval (hanya pesan info).
  *
- * Jalankan manual di database tujuan (tidak ikut `npm run migrate`), sebelum file 05.
+ * Jalankan manual di database tujuan (tidak ikut `npm run migrate`), sebelum file 06.
  */
 SET ANSI_NULLS ON
 GO

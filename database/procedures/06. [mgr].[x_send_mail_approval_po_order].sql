@@ -15,7 +15,7 @@
  * Status po_orderhd : U = menunggu approval, A = approved, M = modify, C = reject.
  *
  * Jalankan manual di database tujuan (tidak ikut `npm run migrate`).
- * Buat dulu mgr.x_send_mail_feedback_po_order (file 04) dan mgr.x_send_qrcode_po_order (file 06).
+ * Buat dulu mgr.x_send_mail_feedback_po_order (file 04) dan mgr.x_send_qrcode_po_order (file 05).
  */
 SET ANSI_NULLS ON
 GO
