@@ -12,6 +12,10 @@ const APPR_TYPE = 'C';
 const DEFAULT_MODULE = 'PR';
 /** Module Purchase Order; dicatat di approval_qrcode.module = 'PO'. */
 const PO_MODULE = 'PO';
+/** SPK: module 'CM' + trx_type 'SPK', approver di mgr.cm_authorized_person type 'S'. */
+const SPK_MODULE = 'CM';
+const SPK_TRX_TYPE = 'SPK';
+const SPK_APPR_TYPE = 'S';
 /** Lokasi QR per dokumen per level (lihat database/002_create_approval_qrcode.sql). */
 const QR_TABLE = 'mgr.approval_qrcode';
 /** Awalan balasan sukses; dibaca SP x_send_qrcode_po_request. */
@@ -30,6 +34,7 @@ interface ApprovedRow {
  * QR code bukti approve per level, dipanggil SP approval setiap ada approve (status A).
  *   PR (appr_module PR) -> approver dari mgr.po_authorized_person
  *   PO (appr_module PO) -> approver dari mgr.po_approver
+ *   SPK (appr_module CM, trx_type SPK) -> approver dari mgr.cm_authorized_person type S
  * Data diambil ulang dari database (bukan dari body), lalu PNG disimpan di FTP:
  *   qrcode/{entity_cd}_{doc_no}_{level_no}.png  (ditimpa bila level yang sama di-approve ulang)
  * Lokasinya dicatat di mgr.approval_qrcode (satu baris per dokumen per level).
@@ -126,7 +131,20 @@ export class QrCodeService implements OnModuleInit {
            ORDER BY a.approved_date`,
           [doc.entityCd, doc.docNo, levelNo, userId, userId],
         )
-      : await this.db.query<ApprovedRow>(
+      : isSpk(doc)
+        ? // SPK: trx_type di cm_authorized_person kosong, jadi disaring dengan type 'S' + project_no.
+          await this.db.query<ApprovedRow>(
+            `SELECT a.project_no, a.user_id, u.description AS user_name,
+                    CONVERT(varchar(19), a.approved_date, 120) AS approved_text, e.entity_name
+             FROM mgr.cm_authorized_person a WITH (NOLOCK)
+             LEFT JOIN mgr.security_users u WITH (NOLOCK) ON u.name = a.user_id
+             LEFT JOIN mgr.cf_entity e WITH (NOLOCK) ON e.entity_cd = a.entity_cd
+             WHERE a.entity_cd = ? AND a.project_no = ? AND a.doc_no = ? AND a.level_no = ? AND a.type = ? AND a.status = 'A'
+               AND (? IS NULL OR a.user_id = ?)
+             ORDER BY a.approved_date`,
+            [doc.entityCd, doc.projectNo, doc.docNo, levelNo, SPK_APPR_TYPE, userId, userId],
+          )
+        : await this.db.query<ApprovedRow>(
           `SELECT a.project_no, a.user_id, u.description AS user_name,
                   CONVERT(varchar(19), a.approved_date, 120) AS approved_text, e.entity_name
            FROM mgr.po_authorized_person a WITH (NOLOCK)
@@ -189,7 +207,19 @@ export class QrCodeService implements OnModuleInit {
              ORDER BY a.level_no`,
             [doc.entityCd, doc.docNo, currentLevel, doc.trxType, doc.module],
           )
-        : await this.db.query<{ level_no: number }>(
+        : isSpk(doc)
+          ? await this.db.query<{ level_no: number }>(
+              `SELECT DISTINCT a.level_no
+               FROM mgr.cm_authorized_person a WITH (NOLOCK)
+               WHERE a.entity_cd = ? AND a.project_no = ? AND a.doc_no = ? AND a.type = ? AND a.status = 'A' AND a.level_no <> ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM ${QR_TABLE} q WITH (NOLOCK)
+                   WHERE q.entity_cd = a.entity_cd AND q.project_no = a.project_no AND q.doc_no = a.doc_no
+                     AND q.trx_type = ? AND q.module = ? AND q.level_no = a.level_no)
+               ORDER BY a.level_no`,
+              [doc.entityCd, doc.projectNo, doc.docNo, SPK_APPR_TYPE, currentLevel, doc.trxType, doc.module],
+            )
+          : await this.db.query<{ level_no: number }>(
             `SELECT DISTINCT a.level_no
              FROM mgr.po_authorized_person a WITH (NOLOCK)
              WHERE a.entity_cd = ? AND a.doc_no = ? AND a.trx_type = ? AND a.module = ?
@@ -247,6 +277,11 @@ export class QrCodeService implements OnModuleInit {
 /** appr_module 'PO' (dari SP x_send_qrcode_po_order) = Purchase Order: approver di mgr.po_approver. */
 function isPurchaseOrder(doc: DocKey): boolean {
   return doc.module.toUpperCase() === PO_MODULE;
+}
+
+/** Progress / klaim memakai module 'CM' juga, jadi trx_type ikut diperiksa. */
+function isSpk(doc: DocKey): boolean {
+  return doc.module.toUpperCase() === SPK_MODULE && doc.trxType.toUpperCase() === SPK_TRX_TYPE;
 }
 
 interface DocKey {
