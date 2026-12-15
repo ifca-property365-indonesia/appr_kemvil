@@ -10,6 +10,8 @@ import { AppLoggerService } from '../../common/logger/app-logger.service';
 const QR_DIR = 'qrcode';
 const APPR_TYPE = 'C';
 const DEFAULT_MODULE = 'PR';
+/** Module Purchase Order; dicatat di approval_qrcode.module = 'PO'. */
+const PO_MODULE = 'PO';
 /** Lokasi QR per dokumen per level (lihat database/002_create_approval_qrcode.sql). */
 const QR_TABLE = 'mgr.approval_qrcode';
 /** Awalan balasan sukses; dibaca SP x_send_qrcode_po_request. */
@@ -26,6 +28,8 @@ interface ApprovedRow {
 
 /**
  * QR code bukti approve per level, dipanggil SP approval setiap ada approve (status A).
+ *   PR (appr_module PR) -> approver dari mgr.po_authorized_person
+ *   PO (appr_module PO) -> approver dari mgr.po_approver
  * Data diambil ulang dari database (bukan dari body), lalu PNG disimpan di FTP:
  *   qrcode/{entity_cd}_{doc_no}_{level_no}.png  (ditimpa bila level yang sama di-approve ulang)
  * Lokasinya dicatat di mgr.approval_qrcode (satu baris per dokumen per level).
@@ -109,18 +113,31 @@ export class QrCodeService implements OnModuleInit {
    * Mengembalikan null bila level tersebut belum di-approve.
    */
   private async createLevel(doc: DocKey, levelNo: string, userId: string | null): Promise<LevelResult | null> {
-    const rows = await this.db.query<ApprovedRow>(
-      `SELECT a.project_no, a.user_id, u.description AS user_name,
-              CONVERT(varchar(19), a.approved_date, 120) AS approved_text, e.entity_name
-       FROM mgr.po_authorized_person a WITH (NOLOCK)
-       LEFT JOIN mgr.security_users u WITH (NOLOCK) ON u.name = a.user_id
-       LEFT JOIN mgr.cf_entity e WITH (NOLOCK) ON e.entity_cd = a.entity_cd
-       WHERE a.entity_cd = ? AND a.doc_no = ? AND a.level_no = ? AND a.trx_type = ?
-         AND a.module = ? AND a.type = ? AND a.status = 'A'
-         AND (? IS NULL OR a.user_id = ?)
-       ORDER BY a.approved_date`,
-      [doc.entityCd, doc.docNo, levelNo, doc.trxType, doc.module, APPR_TYPE, userId, userId],
-    );
+    const rows = isPurchaseOrder(doc)
+      ? // PO: approver dari mgr.po_approver (authorised_id); tabel ini tidak punya project_no/module/type.
+        await this.db.query<ApprovedRow>(
+          `SELECT NULL AS project_no, a.authorised_id AS user_id, u.description AS user_name,
+                  CONVERT(varchar(19), a.approved_date, 120) AS approved_text, e.entity_name
+           FROM mgr.po_approver a WITH (NOLOCK)
+           LEFT JOIN mgr.security_users u WITH (NOLOCK) ON u.name = a.authorised_id
+           LEFT JOIN mgr.cf_entity e WITH (NOLOCK) ON e.entity_cd = a.entity_cd
+           WHERE a.entity_cd = ? AND a.order_no = ? AND a.level_no = ? AND a.status = 'A'
+             AND (? IS NULL OR a.authorised_id = ?)
+           ORDER BY a.approved_date`,
+          [doc.entityCd, doc.docNo, levelNo, userId, userId],
+        )
+      : await this.db.query<ApprovedRow>(
+          `SELECT a.project_no, a.user_id, u.description AS user_name,
+                  CONVERT(varchar(19), a.approved_date, 120) AS approved_text, e.entity_name
+           FROM mgr.po_authorized_person a WITH (NOLOCK)
+           LEFT JOIN mgr.security_users u WITH (NOLOCK) ON u.name = a.user_id
+           LEFT JOIN mgr.cf_entity e WITH (NOLOCK) ON e.entity_cd = a.entity_cd
+           WHERE a.entity_cd = ? AND a.doc_no = ? AND a.level_no = ? AND a.trx_type = ?
+             AND a.module = ? AND a.type = ? AND a.status = 'A'
+             AND (? IS NULL OR a.user_id = ?)
+           ORDER BY a.approved_date`,
+          [doc.entityCd, doc.docNo, levelNo, doc.trxType, doc.module, APPR_TYPE, userId, userId],
+        );
     if (rows.length === 0) return null;
 
     const content = qrContent(doc.entityCd, doc.docNo, levelNo, rows);
@@ -160,18 +177,30 @@ export class QrCodeService implements OnModuleInit {
   private async fillMissing(doc: DocKey, currentLevel: string): Promise<string[]> {
     let levels: string[];
     try {
-      const rows = await this.db.query<{ level_no: number }>(
-        `SELECT DISTINCT a.level_no
-         FROM mgr.po_authorized_person a WITH (NOLOCK)
-         WHERE a.entity_cd = ? AND a.doc_no = ? AND a.trx_type = ? AND a.module = ?
-           AND a.type = ? AND a.status = 'A' AND a.level_no <> ?
-           AND NOT EXISTS (
-             SELECT 1 FROM ${QR_TABLE} q WITH (NOLOCK)
-             WHERE q.entity_cd = a.entity_cd AND q.doc_no = a.doc_no AND q.trx_type = a.trx_type
-               AND q.module = a.module AND q.level_no = a.level_no)
-         ORDER BY a.level_no`,
-        [doc.entityCd, doc.docNo, doc.trxType, doc.module, APPR_TYPE, currentLevel],
-      );
+      const rows = isPurchaseOrder(doc)
+        ? await this.db.query<{ level_no: number }>(
+            `SELECT DISTINCT a.level_no
+             FROM mgr.po_approver a WITH (NOLOCK)
+             WHERE a.entity_cd = ? AND a.order_no = ? AND a.status = 'A' AND a.level_no <> ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${QR_TABLE} q WITH (NOLOCK)
+                 WHERE q.entity_cd = a.entity_cd AND q.doc_no = a.order_no AND q.trx_type = ?
+                   AND q.module = ? AND q.level_no = a.level_no)
+             ORDER BY a.level_no`,
+            [doc.entityCd, doc.docNo, currentLevel, doc.trxType, doc.module],
+          )
+        : await this.db.query<{ level_no: number }>(
+            `SELECT DISTINCT a.level_no
+             FROM mgr.po_authorized_person a WITH (NOLOCK)
+             WHERE a.entity_cd = ? AND a.doc_no = ? AND a.trx_type = ? AND a.module = ?
+               AND a.type = ? AND a.status = 'A' AND a.level_no <> ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${QR_TABLE} q WITH (NOLOCK)
+                 WHERE q.entity_cd = a.entity_cd AND q.doc_no = a.doc_no AND q.trx_type = a.trx_type
+                   AND q.module = a.module AND q.level_no = a.level_no)
+             ORDER BY a.level_no`,
+            [doc.entityCd, doc.docNo, doc.trxType, doc.module, APPR_TYPE, currentLevel],
+          );
       levels = rows.map((r) => text(r.level_no));
     } catch (err: any) {
       this.logger.transaction('QR_CODE', 'GAGAL', `cek level tanpa QR doc_no ${doc.docNo}: ${err?.message ?? err}`, {
@@ -213,6 +242,11 @@ export class QrCodeService implements OnModuleInit {
       [row.file_path, row.file_url, ...key, ...key, row.file_path, row.file_url],
     );
   }
+}
+
+/** appr_module 'PO' (dari SP x_send_qrcode_po_order) = Purchase Order: approver di mgr.po_approver. */
+function isPurchaseOrder(doc: DocKey): boolean {
+  return doc.module.toUpperCase() === PO_MODULE;
 }
 
 interface DocKey {
