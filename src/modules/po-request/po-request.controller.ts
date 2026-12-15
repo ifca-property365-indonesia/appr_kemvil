@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Header, Param, Post } from '@nestjs/common';
 import { ApiBody, ApiConsumes, ApiOperation, ApiParam, ApiProduces, ApiTags } from '@nestjs/swagger';
+import { CmSpkService } from '../cm-spk/cm-spk.service';
 import { PoOrderService } from '../po-order/po-order.service';
 import { PoRequestService } from './po-request.service';
 
@@ -9,9 +10,10 @@ export class PoRequestController {
   constructor(
     private readonly service: PoRequestService,
     private readonly poOrder: PoOrderService,
+    private readonly cmSpk: CmSpkService,
   ) {}
 
-  /** POST /api/maildata - dipanggil SP approval PR (x_send_mail_approval_po_request) dan PO (x_send_mail_approval_po_order). */
+  /** POST /api/maildata - dipanggil SP approval PR (..._po_request), PO (..._po_order) dan SPK (..._cm_spk). */
   @Post('maildata')
   @Header('Content-Type', 'text/plain; charset=utf-8')
   @ApiOperation({
@@ -19,6 +21,7 @@ export class PoRequestController {
     description:
       'module = PoRequest -> email ke approver PR; module = PoRequestFeedback -> email feedback ke pembuat PR. ' +
       'module = PoOrder -> email ke approver PO; module = PoOrderFeedback -> email feedback ke pembuat PO. ' +
+      'module = CmSpk -> email ke approver SPK; module = CmSpkFeedback -> email feedback ke pembuat SPK. ' +
       'Balasan teks "Email berhasil dikirim ke: ..." dibaca SP sebagai sukses.',
   })
   @ApiProduces('text/plain')
@@ -51,6 +54,9 @@ export class PoRequestController {
   send(@Body() body: Record<string, any>) {
     if (body?.module === 'PoOrder' || body?.module === 'PoOrderFeedback') {
       return this.poOrder.send(body);
+    }
+    if (body?.module === 'CmSpk' || body?.module === 'CmSpkFeedback') {
+      return this.cmSpk.send(body);
     }
     return this.service.send(body);
   }
