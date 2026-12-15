@@ -11,7 +11,7 @@ import { AppLoggerService } from '../../common/logger/app-logger.service';
 import { ApprovalMailService } from '../../common/mail/approval-mail.service';
 import { ViewService } from '../../common/view/view.service';
 
-/** Stored procedure approval PO (lihat database/procedures/06. [mgr].[x_send_mail_approval_po_order].sql). */
+/** Stored procedure approval PO (lihat database/procedures/live/06. [mgr].[x_send_mail_approval_po_order].sql). */
 const PROCEDURE = 'mgr.x_send_mail_approval_po_order';
 /** Urutan approver PO: satu baris per level_no per authorised_id. */
 const APPROVAL_TABLE = 'mgr.po_approver';

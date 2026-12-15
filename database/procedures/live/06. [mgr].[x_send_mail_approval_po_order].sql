@@ -1,38 +1,38 @@
+USE [kemvil_live]
+GO
 /*
- * mgr.x_send_mail_approval_cm_spk
+ * mgr.x_send_mail_approval_po_order
  *
- * Approval SPK (kontrak) lewat email:
- *   - urutan approver dari mgr.cm_authorized_person dengan type = 'S' (type P = progress, C = klaim: tidak disentuh)
- *   - status dokumen di mgr.pl_contract.status_approval. Baris pl_contract boleh tidak ada: approval tetap
- *     diproses di cm_authorized_person, hanya update pl_contract yang tidak mengenai baris apa pun
- *   - feedback hanya ke pembuat SPK (mgr.x_send_mail_feedback_cm_spk)
- *   - setiap approve (A) membuat QR code bukti approve (mgr.x_send_qrcode_cm_spk)
+ * Approval Purchase Order lewat email, sama dengan mgr.x_send_mail_approval_po_request tetapi:
+ *   - urutan approver dari mgr.po_approver (authorised_id per level_no), bukan po_authorized_person
+ *   - status dokumen di mgr.po_orderhd.status / level_no, detail di mgr.po_orderdt.status
+ *   - feedback hanya ke pembuat PO (mgr.x_send_mail_feedback_po_order)
+ *   - setiap approve (A) membuat QR code bukti approve (mgr.x_send_qrcode_po_order)
  *
  * Pemakaian:
  *   kirim email ke approver yang sedang ditunggu  : @rt_level_no = '0'
  *   keputusan approver (dari aplikasi / link email): @rt_level_no = level approver, @rt_status = A / M / C
  *
- * Kode Reject: parameter 'C', di database disimpan 'R' (sama dengan SP lama x_approval_mail_contract).
- * Status cm_authorized_person        : N = belum giliran, O = menunggu, A = approve, M = modify, R = reject.
- * Status pl_contract.status_approval : NULL = menunggu approval, A = approved, M = modify, R = reject.
+ * Status po_approver: N = belum giliran, O = menunggu, A = approve, M = modify, C = reject.
+ * Status po_orderhd : U = menunggu approval, A = approved, M = modify, C = reject.
  *
  * Jalankan manual di database tujuan (tidak ikut `npm run migrate`).
- * Buat dulu mgr.x_send_mail_feedback_cm_spk (file 07) dan mgr.x_send_qrcode_cm_spk (file 08).
+ * Buat dulu mgr.x_send_mail_feedback_po_order (file 04) dan mgr.x_send_qrcode_po_order (file 05).
  */
 SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
 GO
 
-CREATE OR ALTER PROCEDURE [mgr].[x_send_mail_approval_cm_spk]
+CREATE OR ALTER PROCEDURE [mgr].[x_send_mail_approval_po_order]
 	@rt_entity_cd		varchar(4),
-	@rt_project_no		varchar(20),		-- wajib sesuai cm_authorized_person.project_no
-	@rt_doc_no			varchar(30),		-- cm_authorized_person.doc_no = pl_contract.contract_no, contoh: C2612008
-	@rt_trx_type		varchar(4),			-- cm_authorized_person.trx_type kosong untuk SPK; boleh kosong (dianggap 'SPK')
+	@rt_project_no		varchar(20),		-- tidak ada di po_orderhd/po_approver; diteruskan ke email & feedback
+	@rt_doc_no			varchar(30),		-- po_orderhd.order_no
+	@rt_trx_type		varchar(4),			-- po_orderhd.order_trx_type, contoh: PO
 	@rt_status			varchar(1),
 	@rt_level_no		varchar(12),
 	@rt_reason			varchar(max),
-	@rt_user_id			varchar(10) = NULL,	-- approver yang memproses (user_id); NULL = semua approver di level tsb
+	@rt_user_id			varchar(10) = NULL,	-- approver yang memproses (authorised_id); NULL = semua approver di level tsb
 	@debug				bit = 0				-- 1 = print semua langkah + body, TIDAK kirim HTTP
 AS
 SET NOCOUNT ON
@@ -43,14 +43,12 @@ DECLARE @f_entity_name		varchar(255)
 DECLARE @f_approve_exist	varchar(max) = 'EMPTY'
 DECLARE @f_prepared_by		varchar(30)
 DECLARE @f_descs			varchar(max)
-DECLARE @f_contractor_name	varchar(255)
-DECLARE @f_contract_ref		varchar(255)
+DECLARE @f_supplier_name	varchar(255)
 DECLARE @f_currency_cd		varchar(4)
 DECLARE @f_amount			varchar(30)
 DECLARE @err_msg			nvarchar(2048)
 DECLARE @msg				nvarchar(2047)
 DECLARE @rows				int
-DECLARE @db_status			char(1) = CASE @rt_status WHEN 'C' THEN 'R' ELSE @rt_status END	-- Reject disimpan 'R'
 DECLARE @i					int = 1
 DECLARE @n					int
 DECLARE @p					int
@@ -67,8 +65,6 @@ DECLARE @ole_src			varchar(255)
 DECLARE @ole_desc			varchar(2000)
 
 SET @rt_user_id = NULLIF(LTRIM(RTRIM(@rt_user_id)), '')
--- trx_type SPK di cm_authorized_person kosong -> 'SPK' supaya terisi di email & mgr.approval_qrcode
-SET @rt_trx_type = ISNULL(NULLIF(LTRIM(RTRIM(@rt_trx_type)), ''), 'SPK')
 -- reason kosong / NULL / '0' -> 'no note'
 SET @rt_reason  = ISNULL(NULLIF(NULLIF(LTRIM(RTRIM(@rt_reason)), ''), '0'), 'no note')
 
@@ -83,7 +79,7 @@ END
 -- ======================================================================
 -- 1. UPDATE APPROVAL (hanya bagian ini yang dalam transaksi)
 --    level N approve -> kalau ada level berikutnya: buka (N -> O) lalu kirim email
---                    -> kalau tidak ada: SPK final approved (pl_contract.status_approval = A, bila ada)
+--                    -> kalau tidak ada: PO final approved (po_orderhd.status = A)
 -- ======================================================================
 IF @rt_level > 0
 BEGIN
@@ -94,55 +90,52 @@ BEGIN
 		IF @rt_status NOT IN ('A', 'M', 'C')
 			RAISERROR('Status %s tidak dikenal (A/M/C)', 16, 1, @rt_status)
 
-		-- a. proses approver ini di level saat ini (harus masih 'O'; 'M' = sedang direvisi, belum diajukan ulang)
-		UPDATE mgr.cm_authorized_person
-		SET status = @db_status, approved_date = GETDATE(), note_approval = LEFT(@rt_reason, 255)
-		WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND doc_no = @rt_doc_no AND type = 'S'
+		-- a. proses approver ini di level saat ini (harus masih 'O', atau 'M' = level terkecil setelah reset Modify)
+		UPDATE mgr.po_approver
+		SET status = @rt_status, approved_date = GETDATE(), note_approval = LEFT(@rt_reason, 255)
+		WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no
 		  AND level_no = @rt_level
-		  AND (@rt_user_id IS NULL OR user_id = @rt_user_id)
-		  AND status = 'O'
+		  AND (@rt_user_id IS NULL OR authorised_id = @rt_user_id)
+		  AND status IN ('O', 'M')
 
 		SET @rows = @@ROWCOUNT
 		IF @debug = 1
 		BEGIN
-			SET @msg = CONCAT('UPDATE cm_authorized_person level ', @rt_level, ' user ', ISNULL(@rt_user_id, '(semua)'),
-							  ' O -> ', @db_status, ' : ', @rows, ' baris')
+			SET @msg = CONCAT('UPDATE po_approver level ', @rt_level, ' user ', ISNULL(@rt_user_id, '(semua)'),
+							  ' O -> ', @rt_status, ' : ', @rows, ' baris')
 			RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
 		END
 
 		-- sudah diproses / bukan gilirannya -> jangan buka level berikut & jangan kirim email lagi
 		IF @rows = 0
-			RAISERROR('Level %s user %s SPK %s tidak berstatus O (sudah diproses?)', 16, 1,
+			RAISERROR('Level %s user %s PO %s tidak berstatus O/M (sudah diproses?)', 16, 1,
 					  @rt_level_no, @rt_user_id, @rt_doc_no)
 
-		-- b. MODIFY / REJECT: selesai, tidak ada email ke level berikutnya; feedback ke pembuat SPK
+		-- b. MODIFY / REJECT: selesai, tidak ada email ke level berikutnya; feedback ke pembuat PO
 		IF @rt_status IN ('M', 'C')
 		BEGIN
-			-- Reject: approver yang belum memproses (O/M/N) ikut R; baris yang sudah A tetap sebagai riwayat
+			-- Reject: approver yang belum memproses (O/M/N) ikut C; baris yang sudah A tetap sebagai riwayat
 			IF @rt_status = 'C'
-				UPDATE mgr.cm_authorized_person
-				SET status = 'R'
-				WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND doc_no = @rt_doc_no AND type = 'S'
+				UPDATE mgr.po_approver
+				SET status = 'C'
+				WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no
 				  AND status IN ('O', 'M', 'N')
 
-			-- pl_contract bisa tidak ada: 0 baris bukan error
-			UPDATE mgr.pl_contract
-			SET status_approval = @db_status
-			WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND contract_no = @rt_doc_no
+			UPDATE mgr.po_orderhd
+			SET status = @rt_status
+			WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND order_trx_type = @rt_trx_type
 
-			SET @rows = @@ROWCOUNT
-			IF @debug = 1
-			BEGIN
-				SET @msg = CONCAT('UPDATE pl_contract.status_approval : ', @rows, ' baris', CASE WHEN @rows = 0 THEN ' (pl_contract tidak ada, approval tetap diproses)' END)
-				RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
-			END
+			-- commitment dilepas (sama dengan SP lama x_approval_mail_po)
+			UPDATE mgr.po_orderdt
+			SET status = @rt_status, committed_amt = 0, uncommit_amt = 0
+			WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no
 
 			COMMIT TRANSACTION
-			IF @debug = 1 RAISERROR('EXIT: status M/C, kirim feedback ke pembuat SPK', 0, 1) WITH NOWAIT
+			IF @debug = 1 RAISERROR('EXIT: status M/C, kirim feedback ke pembuat PO', 0, 1) WITH NOWAIT
 
 			-- di luar transaksi; gagal kirim feedback tidak membatalkan approval
 			BEGIN TRY
-				EXEC mgr.x_send_mail_feedback_cm_spk
+				EXEC mgr.x_send_mail_feedback_po_order
 					@rt_entity_cd, @rt_project_no, @rt_doc_no, @rt_trx_type,
 					@rt_status, @rt_level_no, @rt_reason, @rt_user_id, @debug
 			END TRY
@@ -159,10 +152,10 @@ BEGIN
 			BEGIN
 				UPDATE a
 				SET status = CASE WHEN a.level_no = f.first_level THEN 'M' ELSE 'N' END
-				FROM mgr.cm_authorized_person a
-				CROSS APPLY (SELECT MIN(l.level_no) AS first_level FROM mgr.cm_authorized_person l
-							 WHERE l.entity_cd = a.entity_cd AND l.project_no = a.project_no AND l.doc_no = a.doc_no AND l.type = 'S') f
-				WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
+				FROM mgr.po_approver a
+				CROSS APPLY (SELECT MIN(l.level_no) AS first_level FROM mgr.po_approver l
+							 WHERE l.entity_cd = a.entity_cd AND l.order_no = a.order_no) f
+				WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no
 
 				SET @rows = @@ROWCOUNT
 				IF @debug = 1
@@ -175,14 +168,14 @@ BEGIN
 		END
 
 		-- c. masih ada approver lain di level yang sama yang belum approve -> tunggu
-		IF EXISTS (SELECT 1 FROM mgr.cm_authorized_person
-				   WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND doc_no = @rt_doc_no AND type = 'S'
-					 AND level_no = @rt_level AND status = 'O')
+		IF EXISTS (SELECT 1 FROM mgr.po_approver
+				   WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no
+					 AND level_no = @rt_level AND status IN ('O', 'M'))
 		BEGIN
 			COMMIT TRANSACTION
-			-- QR code bukti approve level ini -> FTP qrcode/{entity}_{doc_no}_{level}.png; gagal tidak membatalkan approval
+			-- QR code bukti approve level ini -> FTP qrcode/{entity}_{order_no}_{level}.png; gagal tidak membatalkan approval
 			BEGIN TRY
-				EXEC mgr.x_send_qrcode_cm_spk
+				EXEC mgr.x_send_qrcode_po_order
 					@rt_entity_cd, @rt_project_no, @rt_doc_no, @rt_trx_type,
 					@rt_level_no, @rt_user_id, @debug
 			END TRY
@@ -197,11 +190,11 @@ BEGIN
 		-- d. buka level berikutnya: N -> O
 		UPDATE a
 		SET status = 'O'
-		FROM mgr.cm_authorized_person a
-		WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
+		FROM mgr.po_approver a
+		WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no
 		  AND a.status = 'N'
-		  AND a.level_no = (SELECT MIN(l.level_no) FROM mgr.cm_authorized_person l
-							WHERE l.entity_cd = a.entity_cd AND l.project_no = a.project_no AND l.doc_no = a.doc_no AND l.type = 'S'
+		  AND a.level_no = (SELECT MIN(l.level_no) FROM mgr.po_approver l
+							WHERE l.entity_cd = a.entity_cd AND l.order_no = a.order_no
 							  AND l.level_no > @rt_level AND l.status = 'N')
 
 		SET @rows = @@ROWCOUNT
@@ -211,26 +204,24 @@ BEGIN
 			RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
 		END
 
-		-- e. tidak ada level berikutnya -> SPK final approved
+		-- e. tidak ada level berikutnya -> PO final approved
 		IF @rows = 0
 		BEGIN
-			-- sama dengan SP lama x_approval_mail_contract; pl_contract bisa tidak ada: 0 baris bukan error
-			UPDATE mgr.pl_contract
-			SET status_approval = 'A', subcon_status = 'N'
-			WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND contract_no = @rt_doc_no
+			-- status <> 'S' dipertahankan dari SP lama x_approval_mail_po
+			UPDATE mgr.po_orderhd
+			SET status = 'A', level_no = @rt_level, temp_date2 = GETDATE()
+			WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND order_trx_type = @rt_trx_type
+			  AND status <> 'S'
 
-			SET @rows = @@ROWCOUNT
-			IF @debug = 1
-			BEGIN
-				SET @msg = CONCAT('UPDATE pl_contract.status_approval : ', @rows, ' baris', CASE WHEN @rows = 0 THEN ' (pl_contract tidak ada, approval tetap diproses)' END)
-				RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
-			END
+			UPDATE mgr.po_orderdt
+			SET status = 'A'
+			WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no
 
 			COMMIT TRANSACTION
 
-			-- QR code bukti approve level ini -> FTP qrcode/{entity}_{doc_no}_{level}.png; gagal tidak membatalkan approval
+			-- QR code bukti approve level ini -> FTP qrcode/{entity}_{order_no}_{level}.png; gagal tidak membatalkan approval
 			BEGIN TRY
-				EXEC mgr.x_send_qrcode_cm_spk
+				EXEC mgr.x_send_qrcode_po_order
 					@rt_entity_cd, @rt_project_no, @rt_doc_no, @rt_trx_type,
 					@rt_level_no, @rt_user_id, @debug
 			END TRY
@@ -239,11 +230,11 @@ BEGIN
 				RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
 			END CATCH
 
-			IF @debug = 1 RAISERROR('EXIT: level terakhir, SPK final approved, kirim feedback ke pembuat SPK', 0, 1) WITH NOWAIT
+			IF @debug = 1 RAISERROR('EXIT: level terakhir, PO final approved, kirim feedback ke pembuat PO', 0, 1) WITH NOWAIT
 
 			-- di luar transaksi; gagal kirim feedback tidak membatalkan approval
 			BEGIN TRY
-				EXEC mgr.x_send_mail_feedback_cm_spk
+				EXEC mgr.x_send_mail_feedback_po_order
 					@rt_entity_cd, @rt_project_no, @rt_doc_no, @rt_trx_type,
 					'A', @rt_level_no, @rt_reason, @rt_user_id, @debug
 			END TRY
@@ -254,12 +245,17 @@ BEGIN
 			RETURN
 		END
 
-		-- f. ada level berikutnya: pl_contract tidak menyimpan level, jadi tidak perlu di-update
+		-- f. po_orderhd.level_no = level yang sedang ditunggu, yaitu level yang baru dibuka
+		UPDATE mgr.po_orderhd
+		SET level_no = (SELECT MIN(a.level_no) FROM mgr.po_approver a
+						WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no AND a.status = 'O')
+		WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND order_trx_type = @rt_trx_type
+
 		COMMIT TRANSACTION
 
-		-- QR code bukti approve level ini -> FTP qrcode/{entity}_{doc_no}_{level}.png; gagal tidak membatalkan approval
+		-- QR code bukti approve level ini -> FTP qrcode/{entity}_{order_no}_{level}.png; gagal tidak membatalkan approval
 		BEGIN TRY
-			EXEC mgr.x_send_qrcode_cm_spk
+			EXEC mgr.x_send_qrcode_po_order
 				@rt_entity_cd, @rt_project_no, @rt_doc_no, @rt_trx_type,
 				@rt_level_no, @rt_user_id, @debug
 		END TRY
@@ -271,7 +267,7 @@ BEGIN
 	END TRY
 	BEGIN CATCH
 		IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
-		SET @err_msg = 'Could Not UPDATE SPK Approval: ' + ERROR_MESSAGE()
+		SET @err_msg = 'Could Not UPDATE PO Order Approval: ' + ERROR_MESSAGE()
 		RAISERROR(@err_msg, 16, -1)
 		RETURN
 	END CATCH
@@ -291,63 +287,66 @@ DECLARE @recipients TABLE (
 	sender_addr	varchar(max)
 )
 
--- Data SPK. Sumber utama cm_authorized_person; pl_contract boleh tidak ada (LEFT JOIN), maka
--- contractor / nilai / no. kontrak kosong di email dan pembuat SPK diambil dari cm_authorized_person.audit_user.
-SELECT TOP 1
-	   @f_prepared_by = COALESCE(NULLIF(LTRIM(RTRIM(a.prepared_by)), ''), NULLIF(LTRIM(RTRIM(c.audit_user)), ''), a.audit_user),
-	   @f_descs = COALESCE(NULLIF(LTRIM(RTRIM(a.descs)), ''),
-						   NULLIF(LTRIM(RTRIM(CAST(c.jenis_pekerjaan AS varchar(max)))), ''),
-						   NULLIF(LTRIM(RTRIM(CAST(c.job_descs AS varchar(max)))), ''),
-						   NULLIF(LTRIM(RTRIM(c.remarks)), ''),
-						   LTRIM(RTRIM(a.remarks))),
-	   @f_contract_ref = c.contract_descs,
-	   @f_currency_cd = c.currency_cd,
-	   @f_contractor_name = cr.name,
-	   -- nilai termasuk pajak; total_amount kosong -> contract_amt
-	   @f_amount = CONVERT(varchar(30), CAST(COALESCE(NULLIF(c.total_amount, 0), c.contract_amt) AS money), 1)
-FROM mgr.cm_authorized_person a (NOLOCK)
-LEFT JOIN mgr.pl_contract c (NOLOCK)
-	   ON c.entity_cd = a.entity_cd AND c.project_no = a.project_no AND c.contract_no = a.doc_no
-LEFT JOIN mgr.ap_creditor cr (NOLOCK) ON cr.creditor_acct = c.creditor_acct
-WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
-ORDER BY CASE WHEN NULLIF(LTRIM(RTRIM(a.prepared_by)), '') IS NULL THEN 1 ELSE 0 END, a.level_no
+-- Data PO (sekali saja): pembuat, keterangan, supplier, nilai
+SELECT @f_prepared_by = COALESCE(
+			(SELECT TOP 1 NULLIF(LTRIM(RTRIM(a.prepared_by)), '') FROM mgr.po_approver a (NOLOCK)
+			 WHERE a.entity_cd = h.entity_cd AND a.order_no = h.order_no AND NULLIF(LTRIM(RTRIM(a.prepared_by)), '') IS NOT NULL
+			 ORDER BY a.level_no),
+			h.audit_user),
+	   @f_descs = COALESCE(
+			(SELECT TOP 1 NULLIF(LTRIM(RTRIM(a.descs)), '') FROM mgr.po_approver a (NOLOCK)
+			 WHERE a.entity_cd = h.entity_cd AND a.order_no = h.order_no AND NULLIF(LTRIM(RTRIM(a.descs)), '') IS NOT NULL
+			 ORDER BY a.level_no),
+			h.remarks, h.remark),
+	   @f_currency_cd = h.currency_cd,
+	   @f_supplier_name = c.name
+FROM mgr.po_orderhd h (NOLOCK)
+LEFT JOIN mgr.ap_creditor c (NOLOCK) ON c.creditor_acct = h.supplier_cd
+WHERE h.entity_cd = @rt_entity_cd AND h.order_no = @rt_doc_no AND h.order_trx_type = @rt_trx_type
 
 SET @f_descs = REPLACE(REPLACE(REPLACE(REPLACE(@f_descs, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), '"', '')
 
+-- nilai PO = po_orderhd.po_amt + pajak item (sama dengan view mgr.v_po_app)
+SELECT @f_amount = CONVERT(varchar(30), CAST(ISNULL(h.po_amt, 0)
+			+ ISNULL((SELECT SUM(ISNULL(i.tax_amt, 0)) FROM mgr.po_order_item i (NOLOCK)
+					  WHERE i.entity_cd = h.entity_cd AND i.order_no = h.order_no), 0) AS money), 1)
+FROM mgr.po_orderhd h (NOLOCK)
+WHERE h.entity_cd = @rt_entity_cd AND h.order_no = @rt_doc_no AND h.order_trx_type = @rt_trx_type
+
 INSERT INTO @recipients (user_id, level_no, email_addr, user_name, sender, sender_addr)
-SELECT a.user_id,
+SELECT a.authorised_id,
 	   CAST(CAST(a.level_no AS int) AS varchar(12)),
 	   u.email_add, u.description,
 	   -- sender & kontak klarifikasi:
-	   --   level pertama -> pembuat SPK
+	   --   level pertama -> pembuat PO
 	   --   level 2 dst   -> approver di level sebelumnya
 	   COALESCE(prev.names, pb.description),
 	   COALESCE(prev.emails, pb.email_add)
-FROM mgr.cm_authorized_person a
-LEFT JOIN mgr.security_users u (NOLOCK) ON u.name = a.user_id
+FROM mgr.po_approver a
+LEFT JOIN mgr.security_users u (NOLOCK) ON u.name = a.authorised_id
 LEFT JOIN mgr.security_users pb (NOLOCK) ON pb.name = @f_prepared_by
 OUTER APPLY (
 	SELECT STRING_AGG(CAST(pu.description AS varchar(max)), '; ') AS names,
 		   STRING_AGG(CAST(pu.email_add AS varchar(max)), '; ') AS emails
-	FROM mgr.cm_authorized_person p
-	JOIN mgr.security_users pu (NOLOCK) ON pu.name = p.user_id
-	WHERE p.entity_cd = a.entity_cd AND p.project_no = a.project_no AND p.doc_no = a.doc_no AND p.type = 'S'
-	  AND p.level_no = (SELECT MAX(x.level_no) FROM mgr.cm_authorized_person x
-						WHERE x.entity_cd = a.entity_cd AND x.project_no = a.project_no AND x.doc_no = a.doc_no AND x.type = 'S'
+	FROM mgr.po_approver p
+	JOIN mgr.security_users pu (NOLOCK) ON pu.name = p.authorised_id
+	WHERE p.entity_cd = a.entity_cd AND p.order_no = a.order_no
+	  AND p.level_no = (SELECT MAX(x.level_no) FROM mgr.po_approver x
+						WHERE x.entity_cd = a.entity_cd AND x.order_no = a.order_no
 						  AND x.level_no < a.level_no)
 ) prev
-WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
+WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no
   AND a.status IN ('O', 'M')
   AND a.level_no = (SELECT MIN(l.level_no)
-					FROM mgr.cm_authorized_person l
-					WHERE l.entity_cd = a.entity_cd AND l.project_no = a.project_no AND l.doc_no = a.doc_no AND l.type = 'S'
+					FROM mgr.po_approver l
+					WHERE l.entity_cd = a.entity_cd AND l.order_no = a.order_no
 					  AND l.status IN ('O', 'M'))
 
 SET @n = @@ROWCOUNT
 
 IF @debug = 1
 BEGIN
-	SET @msg = CONCAT('Jumlah penerima: ', @n, ' | pembuat SPK: ', ISNULL(@f_prepared_by, 'NULL'))
+	SET @msg = CONCAT('Jumlah penerima: ', @n, ' | pembuat PO: ', ISNULL(@f_prepared_by, 'NULL'))
 	RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
 END
 
@@ -357,28 +356,32 @@ BEGIN
 	RETURN
 END
 
--- Diajukan ulang setelah Modify: baris level terkecil 'M' dibuka lagi menjadi 'O' dan pl_contract yang masih 'M'
--- kembali menunggu approval (NULL). Aplikasi hanya menerima link saat baris approver 'O', jadi link lama tidak
--- berlaku selama direvisi, termasuk bila pl_contract tidak ada.
-IF @rt_level = 0
+-- Diajukan ulang setelah Modify: level terkecil masih 'M'. Header yang masih 'M' dibuka lagi
+-- menjadi 'U' (menunggu approval) dan level_no kembali ke level pertama, supaya link approval di email berlaku
+-- (aplikasi menolak link selama po_orderhd.status 'M').
+IF EXISTS (SELECT 1 FROM mgr.po_approver
+		   WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND status = 'M')
 BEGIN
 	IF @debug = 0
 	BEGIN
-		UPDATE a
-		SET status = 'O'
-		FROM mgr.cm_authorized_person a
-		JOIN @recipients r ON r.user_id = a.user_id AND r.level_no = a.level_no
-		WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
-		  AND a.status = 'M'
-
-		UPDATE mgr.pl_contract
-		SET status_approval = NULL
-		WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND contract_no = @rt_doc_no
-		  AND status_approval = 'M'
+		UPDATE mgr.po_orderhd
+		SET status = 'U',
+			level_no = (SELECT MIN(a.level_no) FROM mgr.po_approver a
+						WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no AND a.status = 'M')
+		WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND order_trx_type = @rt_trx_type
+		  AND status = 'M'
+		SET @rows = @@ROWCOUNT
 	END
-	ELSE IF EXISTS (SELECT 1 FROM mgr.cm_authorized_person
-					WHERE entity_cd = @rt_entity_cd AND project_no = @rt_project_no AND doc_no = @rt_doc_no AND type = 'S' AND status = 'M')
-		RAISERROR('Diajukan ulang: level terkecil M -> O, pl_contract M -> NULL (debug: tidak di-update)', 0, 1) WITH NOWAIT
+	ELSE
+		SET @rows = (SELECT COUNT(*) FROM mgr.po_orderhd
+					 WHERE entity_cd = @rt_entity_cd AND order_no = @rt_doc_no AND order_trx_type = @rt_trx_type
+					   AND status = 'M')
+
+	IF @debug = 1
+	BEGIN
+		SET @msg = CONCAT('Level terkecil M: po_orderhd.status M -> U : ', @rows, ' baris (debug: tidak di-update)')
+		RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
+	END
 END
 
 -- ======================================================================
@@ -386,7 +389,6 @@ END
 -- ======================================================================
 -- URL aplikasi approval - samakan dengan SP x_send_mail_approval_po_request
 --SELECT @f_api_mail = api_mail FROM mgr.ar_spec (NOLOCK)
---SET @f_api_mail = 'http://10.10.0.25:7354'
 SET @f_api_mail = 'https://apprkemvil.property365.co.id/'
 SET @f_api_mail = ISNULL(@f_api_mail, '')
 -- buang '/' di akhir URL supaya tidak menjadi //api/... (404)
@@ -397,17 +399,17 @@ SELECT @f_entity_name = entity_name
 FROM mgr.cf_entity (NOLOCK) WHERE entity_cd = @rt_entity_cd
 
 -- ---------------- Approver sebelumnya ----------------
-SELECT @f_approve_exist = ISNULL(STRING_AGG(CAST(ISNULL(u.description, a.user_id) AS varchar(max)), '; ')
+SELECT @f_approve_exist = ISNULL(STRING_AGG(CAST(ISNULL(u.description, a.authorised_id) AS varchar(max)), '; ')
 							WITHIN GROUP (ORDER BY a.level_no), 'EMPTY')
-FROM mgr.cm_authorized_person a
-LEFT JOIN mgr.security_users u (NOLOCK) ON u.name = a.user_id
-WHERE a.entity_cd = @rt_entity_cd AND a.project_no = @rt_project_no AND a.doc_no = @rt_doc_no AND a.type = 'S'
+FROM mgr.po_approver a
+LEFT JOIN mgr.security_users u (NOLOCK) ON u.name = a.authorised_id
+WHERE a.entity_cd = @rt_entity_cd AND a.order_no = @rt_doc_no
   AND a.status = 'A'
 
 IF @debug = 1
 BEGIN
 	SET @msg = CONCAT('URL=', @URL, ' | entity_name=', @f_entity_name, ' | approve_exist=', @f_approve_exist,
-					  ' | amount=', @f_currency_cd, ' ', @f_amount, ' | contractor=', @f_contractor_name)
+					  ' | amount=', @f_currency_cd, ' ', @f_amount, ' | supplier=', @f_supplier_name)
 	RAISERROR('%s', 0, 1, @msg) WITH NOWAIT
 END
 
@@ -448,7 +450,7 @@ BEGIN
 
 	SET @Body = (
 		SELECT
-			'CmSpk'								AS module,
+			'PoOrder'								AS module,
 			ISNULL(@rt_entity_cd, '')				AS entity_cd,
 			ISNULL(@rt_project_no, '')				AS project_no,
 			ISNULL(@rt_doc_no, '')					AS doc_no,
@@ -460,8 +462,7 @@ BEGIN
 			ISNULL(@f_entity_name, '')				AS entity_name,
 			ISNULL(r.email_addr, '')				AS email_addr,
 			ISNULL(@f_descs, '')					AS descs,
-			ISNULL(@f_contractor_name, '')			AS contractor_name,
-			ISNULL(@f_contract_ref, '')					AS contract_ref,
+			ISNULL(@f_supplier_name, '')			AS supplier_name,
 			ISNULL(LTRIM(RTRIM(@f_currency_cd)), '')	AS currency_cd,
 			ISNULL(@f_amount, '')					AS amount,
 			ISNULL(r.user_name, '')					AS user_name,
