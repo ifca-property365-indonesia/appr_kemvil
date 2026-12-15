@@ -11,7 +11,7 @@ import { AppLoggerService } from '../../common/logger/app-logger.service';
 import { ApprovalMailService } from '../../common/mail/approval-mail.service';
 import { ViewService } from '../../common/view/view.service';
 
-/** Stored procedure approval SPK (lihat database/procedures/09. [mgr].[x_send_mail_approval_cm_spk].sql). */
+/** Stored procedure approval SPK (lihat database/procedures/live/09. [mgr].[x_send_mail_approval_cm_spk].sql). */
 const PROCEDURE = 'mgr.x_send_mail_approval_cm_spk';
 /** Urutan approver SPK: satu baris per level_no per user_id, type 'S' (P = progress, C = klaim). */
 const APPROVAL_TABLE = 'mgr.cm_authorized_person';
