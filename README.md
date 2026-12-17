@@ -75,7 +75,7 @@ Script ada di dua folder, isinya sama kecuali baris `USE` dan `@f_api_mail`:
 | Folder | Database | URL aplikasi |
 | --- | --- | --- |
 | `database/procedures/live/` | `kemvil_live` | `https://apprkemvil.property365.co.id/` |
-| `database/procedures/test/` | `kemvil_test` | `http://10.10.0.25:7354` |
+| `database/procedures/test/` | `kemvil_test` | `https://ifcademo.property365.co.id:7354/` |
 
 Jalankan **manual** di SSMS sesuai nomor: 01-03 PR, 04-06 PO, 07-09 SPK. Setiap
 perubahan SP harus dibuat di kedua folder. Aplikasi di port 7354 harus memakai
@@ -91,11 +91,10 @@ database `kemvil_test` di `.env`-nya.
 | `@rt_user_id` | approver yang memproses. `NULL` = semua approver di level tsb |
 | `@debug` | `1` = print setiap langkah dan body JSON tanpa mengirim HTTP |
 
-URL aplikasi diisi pada SP (`@f_api_mail`), lihat tabel di atas. Untuk test,
-SQL Server dan aplikasi berada di jaringan yang sama,
-jadi pakai **HTTP** langsung ke Node: `https://<IP>` selalu gagal dengan error
-"The host name in the certificate is invalid". SP butuh
-`Ole Automation Procedures` aktif di SQL Server.
+URL aplikasi diisi pada SP (`@f_api_mail`), lihat tabel di atas. Untuk HTTPS
+pakai nama host, bukan IP: `https://<IP>` gagal dengan error "The host name in
+the certificate is invalid". SP butuh `Ole Automation Procedures` aktif di SQL
+Server.
 
 Contoh uji tanpa mengubah data:
 

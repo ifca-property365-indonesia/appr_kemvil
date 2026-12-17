@@ -389,7 +389,7 @@ END
 -- ======================================================================
 -- URL aplikasi approval - samakan dengan SP x_send_mail_approval_po_request
 --SELECT @f_api_mail = api_mail FROM mgr.ar_spec (NOLOCK)
-SET @f_api_mail = 'http://10.10.0.25:7354'
+SET @f_api_mail = 'https://ifcademo.property365.co.id:7354/'
 SET @f_api_mail = ISNULL(@f_api_mail, '')
 -- buang '/' di akhir URL supaya tidak menjadi //api/... (404)
 WHILE RIGHT(@f_api_mail, 1) = '/' SET @f_api_mail = LEFT(@f_api_mail, LEN(@f_api_mail) - 1)
