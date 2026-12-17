@@ -16,10 +16,11 @@
         .sub { margin: 0 0 20px; color: var(--muted); }
         .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
         .bar label { font-weight: bold; }
+        .bar select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; background: var(--card); color: var(--text); }
         .bar input { flex: 1 1 240px; max-width: 360px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; }
         .bar .count { margin-left: auto; color: var(--muted); }
         button { font: inherit; cursor: pointer; border-radius: 6px; padding: 8px 14px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
-        button:focus-visible, input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+        button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
         button.primary { background: var(--brand); border-color: var(--brand); color: #fff; white-space: nowrap; }
         button:disabled { opacity: .6; cursor: default; }
         .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
@@ -28,6 +29,7 @@
         th { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); background: #fafbfc; }
         tr:last-child td { border-bottom: 0; }
         .doc { font-weight: bold; }
+        .type { display: inline-block; margin-bottom: 4px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; font-weight: bold; color: var(--muted); }
         .small { font-size: 12px; color: var(--muted); }
         .level { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-weight: bold; white-space: nowrap; }
         .approver { margin-top: 6px; }
@@ -54,11 +56,18 @@
 <body>
 <div class="wrap">
     <h1>Pending Approval</h1>
-    <p class="sub">Documents still waiting for approval. Only the level currently waiting is shown.</p>
+    <p class="sub">Purchase requests, purchase orders and SPK still waiting for approval. Only the level currently waiting is shown.</p>
 
     <div class="bar">
         <label for="q">Search</label>
-        <input id="q" type="search" placeholder="Doc no., description, or approver" autocomplete="off">
+        <input id="q" type="search" placeholder="Doc no., description, supplier, or approver" autocomplete="off">
+        <label for="type">Type</label>
+        <select id="type">
+            <option value="">All</option>
+            <option value="PR">Purchase Request</option>
+            <option value="PO">Purchase Order</option>
+            <option value="SPK">SPK</option>
+        </select>
         <button id="reload" type="button">Refresh</button>
         <span class="count" id="count"></span>
     </div>
@@ -88,6 +97,8 @@
         var rowsEl = document.getElementById('rows');
         var countEl = document.getElementById('count');
         var qEl = document.getElementById('q');
+        var typeEl = document.getElementById('type');
+        var typeNames = { PR: 'Purchase Request', PO: 'Purchase Order', SPK: 'SPK' };
         var docs = [];
 
         function esc(value) {
@@ -111,22 +122,30 @@
 
         function render() {
             var q = qEl.value.trim().toLowerCase();
+            var type = typeEl.value;
             var list = docs.filter(function (d) {
+                if (type && d.doc_type !== type) return false;
                 if (!q) return true;
-                return [d.doc_no, d.descs, d.entity_name].concat(names(d)).join(' ').toLowerCase().indexOf(q) !== -1;
+                return [d.doc_no, d.descs, d.party, d.entity_name].concat(names(d)).join(' ').toLowerCase().indexOf(q) !== -1;
             });
 
             countEl.textContent = list.length + ' of ' + docs.length + ' documents';
             if (docs.length === 0) return message('No documents are waiting for approval.');
-            if (list.length === 0) return message('No documents match "' + qEl.value.trim() + '".');
+            if (list.length === 0) {
+                var q2 = qEl.value.trim();
+                if (!q2) return message('No ' + typeNames[type] + ' documents are waiting for approval.');
+                return message('No ' + (type ? typeNames[type] + ' ' : '') + 'documents match "' + q2 + '".');
+            }
 
             rowsEl.innerHTML = list.map(function (d) {
                 var i = docs.indexOf(d);
                 var approvers = names(d).map(function (n) { return '<div class="approver">' + esc(n) + '</div>'; }).join('');
                 return '<tr>'
-                    + '<td><div class="doc">' + esc(d.doc_no) + '</div><div class="small">' + esc(d.entity_name || d.entity_cd) + '</div>'
+                    + '<td><div class="type">' + esc(typeNames[d.doc_type] || d.doc_type) + '</div>'
+                    + '<div class="doc">' + esc(d.doc_no) + '</div><div class="small">' + esc(d.entity_name || d.entity_cd) + '</div>'
                     + '<div class="small">' + esc(fmtDate(d.request_date)) + '</div></td>'
-                    + '<td class="descs" data-label="Description">' + esc(d.descs) + '</td>'
+                    + '<td class="descs" data-label="Description">' + esc(d.descs)
+                    + (d.party ? '<div class="small">' + esc(d.party) + '</div>' : '') + '</td>'
                     + '<td data-label="Level"><span class="level">Level ' + esc(d.level_no) + '</span>' + approvers + '</td>'
                     + '<td><button type="button" class="primary" data-i="' + i + '">Resend email</button>'
                     + '<div class="result" id="res-' + i + '" role="status"></div></td>'
@@ -159,7 +178,7 @@
             fetch(sendUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-                body: JSON.stringify({ entity_cd: d.entity_cd, doc_no: d.doc_no })
+                body: JSON.stringify({ doc_type: d.doc_type, entity_cd: d.entity_cd, project_no: d.project_no, doc_no: d.doc_no })
             })
                 .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                 .then(function (out) {
@@ -177,6 +196,7 @@
         });
 
         qEl.addEventListener('input', render);
+        typeEl.addEventListener('change', render);
         document.getElementById('reload').addEventListener('click', load);
         load();
     })();
